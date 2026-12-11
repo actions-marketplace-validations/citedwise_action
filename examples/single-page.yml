@@ -1,0 +1,15 @@
+# Audit a preview deployment as soon as it is ready, and fail under a threshold.
+# Works with any host that reports GitHub deployments (Vercel, Netlify, Cloudflare Pages, ...).
+# Copy to .github/workflows/ai-readiness.yml and add the CITEDWISE_API_KEY secret.
+name: AI readiness
+on: [deployment_status]
+jobs:
+  citedwise:
+    if: github.event.deployment_status.state == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: citedwise/action@v1
+        with:
+          url: ${{ github.event.deployment_status.target_url }}
+          fail-under: 80
+          api-key: ${{ secrets.CITEDWISE_API_KEY }}

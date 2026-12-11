@@ -1,0 +1,195 @@
+name: CitedWise AI-readiness check
+description: Fail the build when a page is not ready to be read and cited by AI search (ChatGPT, Claude, Perplexity, Gemini).
+branding:
+  icon: check-circle
+  color: orange
+inputs:
+  url:
+    description: URL to audit (e.g. your preview deployment). Must be publicly reachable.
+    required: true
+  api-key:
+    description: CitedWise API key (free at https://citedwise.com/login). Store it as a repository secret.
+    required: true
+  fail-under:
+    description: Minimum acceptable score (0-100)
+    required: false
+    default: "70"
+  site:
+    description: Set to "true" to audit the whole site instead of one page (Pro and Agency plans)
+    required: false
+    default: "false"
+  api-url:
+    description: CitedWise API base URL
+    required: false
+    default: https://citedwise.com
+  fix-pr:
+    description: >-
+      Set to "true" to open (or update) a pull request with the fix pack when the page has fixes.
+      Needs actions/checkout first and "permissions: contents: write, pull-requests: write". Single-page mode only.
+    required: false
+    default: "false"
+  fix-dir:
+    description: Folder in the repository for the fix pack files
+    required: false
+    default: citedwise-fixes
+  public-dir:
+    description: >-
+      The site's static folder (e.g. public). When set, the pull request creates llms.txt there if it is missing
+      and adds AI search crawler groups to its robots.txt (crawlers it already names are left alone).
+    required: false
+    default: ""
+  fix-branch:
+    description: Branch the fix pull request is pushed to (re-runs update it)
+    required: false
+    default: citedwise/fixes
+  fix-base:
+    description: "Branch the fix pull request targets (default: the repository's default branch)"
+    required: false
+    default: ""
+  github-token:
+    description: Token used to push the fix branch and open the pull request
+    required: false
+    default: ${{ github.token }}
+  version:
+    description: citedwise CLI version from npm
+    required: false
+    default: "0.1.50" # pinned; bump on each CLI release (never float to latest in CI)
+outputs:
+  score:
+    description: The AI-readiness score
+    value: ${{ steps.audit.outputs.score }}
+  report-url:
+    description: Link to the full report
+    value: ${{ steps.audit.outputs.report_url }}
+  pull-request-url:
+    description: The fix pull request, when fix-pr is on and one was opened or updated
+    value: ${{ steps.fixes.outputs.pr_url }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 24
+        # This runs inside the caller's repository: never touch their npm cache (setup-node
+        # otherwise auto-caches when their package.json has a packageManager field, and fails
+        # if they have no lockfile).
+        package-manager-cache: false
+    - id: audit
+      shell: bash
+      env:
+        TARGET_URL: ${{ inputs.url }}
+        FAIL_UNDER: ${{ inputs.fail-under }}
+        CLI_VERSION: ${{ inputs.version }}
+        SITE_MODE: ${{ inputs.site }}
+        CITEDWISE_API_KEY: ${{ inputs.api-key }}
+        CITEDWISE_API_URL: ${{ inputs.api-url }}
+      run: |
+        set +e
+        if [ "$SITE_MODE" = "true" ]; then
+          npx --yes "citedwise@${CLI_VERSION}" site "$TARGET_URL" --json > citedwise-result.json
+        else
+          npx --yes "citedwise@${CLI_VERSION}" "$TARGET_URL" --json > citedwise-result.json
+        fi
+        code=$?
+        set -e
+        if [ "$code" -ne 0 ] && [ "$code" -ne 1 ]; then
+          echo "::error::CitedWise audit failed (exit $code)"; exit "$code"
+        fi
+        # One audit, gated here, so a CI run uses one audit from your quota.
+        node --input-type=module -e '
+          import fs from "node:fs";
+          const r = JSON.parse(fs.readFileSync("citedwise-result.json", "utf8"));
+          const score = r.report ? r.report.score : r.score;
+          const url = r.reportUrl;
+          const min = Number(process.env.FAIL_UNDER);
+          const below = score === null || score < min;
+          const id = typeof r.id === "string" && /^[A-Za-z0-9]{12}$/.test(r.id) ? r.id : "";
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `score=${score}\nreport_url=${url}\nreport_id=${id}\nbelow=${below}\n`);
+          const lines = [`### CitedWise AI-readiness: ${score}/100`, "", `[Full report](${url})`, ""];
+          if (r.fixes) for (const f of r.fixes.slice(0, 8)) lines.push(`- **${f.title}**: ${f.fix ?? f.message}`);
+          if (r.summary) for (const i of r.summary.issues.slice(0, 8)) lines.push(`- **${i.title}**: ${i.fail} failing, ${i.warn} to improve`);
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+        '
+    # Fix pull request: the CLI writes the fix pack into a separate worktree of the base branch,
+    # which is committed to one fixed branch and pushed; one pull request is opened, or updated
+    # on later runs. Inputs reach the script only through environment variables.
+    - id: fixes
+      if: ${{ inputs.fix-pr == 'true' && inputs.site != 'true' && steps.audit.outputs.report_id != '' }}
+      shell: bash
+      env:
+        REPORT_ID: ${{ steps.audit.outputs.report_id }}
+        CLI_VERSION: ${{ inputs.version }}
+        CITEDWISE_API_KEY: ${{ inputs.api-key }}
+        CITEDWISE_API_URL: ${{ inputs.api-url }}
+        FIX_DIR: ${{ inputs.fix-dir }}
+        PUBLIC_DIR: ${{ inputs.public-dir }}
+        FIX_BRANCH: ${{ inputs.fix-branch }}
+        FIX_BASE: ${{ inputs.fix-base }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        if ! git rev-parse --git-dir > /dev/null 2>&1; then
+          echo "::error::fix-pr needs the repository checked out first (actions/checkout)."; exit 1
+        fi
+        base="${FIX_BASE:-$DEFAULT_BRANCH}"
+        # Scheduled runs carry no repository in their event: ask the remote for its default branch.
+        if [ -z "$base" ]; then
+          base="$(git ls-remote --symref origin HEAD | sed -n 's|^ref: refs/heads/\(.*\)[[:space:]]HEAD$|\1|p')"
+        fi
+        for b in "$FIX_BRANCH" "$base"; do
+          if [[ -z "$b" || ! "$b" =~ ^[A-Za-z0-9._/-]+$ || "$b" == -* || "$b" == *..* ]]; then
+            echo "::error::Invalid branch name: '$b'"; exit 1
+          fi
+        done
+        if [ "$FIX_BRANCH" = "$base" ]; then echo "::error::fix-branch must differ from the base branch."; exit 1; fi
+        git fetch --no-tags --depth=1 origin "refs/heads/$base"
+        work="$RUNNER_TEMP/citedwise-fixes"
+        rm -rf "$work"
+        git worktree prune
+        git worktree add --force -B "$FIX_BRANCH" "$work" FETCH_HEAD
+        # The temporary worktree goes whatever happens, so a reused runner starts clean.
+        trap 'git -C "$GITHUB_WORKSPACE" worktree remove --force "$work" 2> /dev/null || true' EXIT
+        manifest="$RUNNER_TEMP/citedwise-fixpack.json"
+        args=(fix-pack "$REPORT_ID" --json --dir "$FIX_DIR")
+        if [ -n "$PUBLIC_DIR" ]; then args+=(--public-dir "$PUBLIC_DIR"); fi
+        (cd "$work" && npx --yes "citedwise@${CLI_VERSION}" "${args[@]}") > "$manifest"
+        node --input-type=module -e '
+          import fs from "node:fs";
+          const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          const dir = process.env.RUNNER_TEMP;
+          fs.writeFileSync(`${dir}/citedwise-files`, m.written.join("\0") + (m.written.length ? "\0" : ""));
+          fs.writeFileSync(`${dir}/citedwise-body.md`, m.prBody);
+          const host = (() => { try { return new URL(m.url).host; } catch { return "your site"; } })();
+          fs.writeFileSync(`${dir}/citedwise-title`, `AI-readiness fixes for ${host} (score ${m.score}/100)`);
+        ' "$manifest"
+        cd "$work"
+        if [ ! -s "$RUNNER_TEMP/citedwise-files" ]; then
+          echo "Nothing to fix: no pull request needed."; exit 0
+        fi
+        xargs -0 git add -- < "$RUNNER_TEMP/citedwise-files"
+        if git diff --cached --quiet; then
+          echo "The fixes are already on $base: no pull request needed."; exit 0
+        fi
+        git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+          commit --quiet -m "$(cat "$RUNNER_TEMP/citedwise-title")" -m "From the CitedWise fix pack. Re-runs replace this commit."
+        # Only this action's own branch is ever force-pushed.
+        git push --force origin "HEAD:refs/heads/$FIX_BRANCH"
+        title="$(cat "$RUNNER_TEMP/citedwise-title")"
+        existing="$(gh pr list --head "$FIX_BRANCH" --base "$base" --state open --json url --jq '.[0].url // empty')"
+        if [ -n "$existing" ]; then
+          gh pr edit "$existing" --title "$title" --body-file "$RUNNER_TEMP/citedwise-body.md" > /dev/null
+          url="$existing"
+        else
+          url="$(gh pr create --base "$base" --head "$FIX_BRANCH" --title "$title" --body-file "$RUNNER_TEMP/citedwise-body.md")"
+        fi
+        echo "pr_url=$url" >> "$GITHUB_OUTPUT"
+        echo "Fix pull request: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+    - if: ${{ steps.audit.outputs.below == 'true' }}
+      shell: bash
+      env:
+        SCORE: ${{ steps.audit.outputs.score }}
+        FAIL_UNDER: ${{ inputs.fail-under }}
+      run: |
+        echo "::error::AI-readiness score $SCORE is below $FAIL_UNDER"
+        exit 1

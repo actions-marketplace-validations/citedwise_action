@@ -1,0 +1,23 @@
+# Open (or update) a pull request with the page's fix pack once a week.
+# Before the first run: Settings -> Actions -> General -> allow GitHub Actions to create pull requests.
+# Run it on a schedule or on pushes to your main branch, not on pull requests from forks: it needs a token that can push.
+# Copy to .github/workflows/ai-readiness-fixes.yml and add the CITEDWISE_API_KEY secret.
+name: AI readiness fixes
+on:
+  schedule: [{ cron: '0 6 * * 1' }]   # Mondays, 06:00 UTC
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  citedwise:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: citedwise/action@v1
+        with:
+          url: https://example.com/
+          api-key: ${{ secrets.CITEDWISE_API_KEY }}
+          fail-under: 0        # report, don't fail the job
+          fix-pr: true
+          public-dir: public   # your site's static folder: llms.txt and robots.txt go here

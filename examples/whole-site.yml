@@ -1,0 +1,18 @@
+# Audit every page in the sitemap once a week (Pro and Agency plans).
+# The score is the site's overall score; the run summary lists the issues by how many pages they affect.
+# Copy to .github/workflows/ai-readiness-site.yml and add the CITEDWISE_API_KEY secret.
+name: AI readiness (whole site)
+on:
+  schedule: [{ cron: '0 6 * * 1' }]   # Mondays, 06:00 UTC
+  workflow_dispatch:
+jobs:
+  citedwise:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: citedwise/action@v1
+        with:
+          url: https://example.com/
+          site: true
+          fail-under: 70
+          api-key: ${{ secrets.CITEDWISE_API_KEY }}

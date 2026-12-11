@@ -1,0 +1,34 @@
+# Runs this Action, from this commit, against a public page.
+# Needs a CITEDWISE_API_KEY repository secret; without one (pull requests from forks) the audit is skipped.
+name: Self-test
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      HAS_KEY: ${{ secrets.CITEDWISE_API_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v5
+      - if: env.HAS_KEY != 'true'
+        run: echo "::notice::No CITEDWISE_API_KEY secret here, so the audit is skipped."
+      - id: citedwise
+        if: env.HAS_KEY == 'true'
+        uses: ./
+        with:
+          url: https://citedwise.com/
+          fail-under: 0
+          api-key: ${{ secrets.CITEDWISE_API_KEY }}
+      - if: env.HAS_KEY == 'true'
+        env:
+          SCORE: ${{ steps.citedwise.outputs.score }}
+          REPORT_URL: ${{ steps.citedwise.outputs.report-url }}
+        run: |
+          echo "score=$SCORE report=$REPORT_URL"
+          [[ "$SCORE" =~ ^[0-9]+$ ]] || { echo "::error::No numeric score output"; exit 1; }
+          [[ "$REPORT_URL" == https://* ]] || { echo "::error::No report URL output"; exit 1; }
